@@ -34,16 +34,18 @@ class MeetingNotesTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'ran out of room'):engine.final_response(reply,allow_plain=True)
         with self.assertRaisesRegex(ValueError,'did not return a finished summary'):engine.final_response('<voxloom_result></voxloom_result> [end of text]',allow_plain=True)
 
-    def test_notes_get_a_larger_token_budget_than_answers(self):
+    def test_notes_get_a_larger_token_budget_context_and_time_than_answers(self):
         budgets=[]
-        def run(argv,**_):
-            budgets.append(argv[argv.index('-n')+1])
+        def run(argv,timeout=600,**_):
+            budgets.append((argv[argv.index('-n')+1],argv[argv.index('-c')+1],timeout))
             return b'<voxloom_result>Overview\nThe workshop was approved [00:00:01].</voxloom_result>'
         request={'models':{'summary':'fixture'},'llama_cli':'fixture','threads':2,'summary_style':'meeting'}
         with tempfile.TemporaryDirectory() as directory,patch.object(engine,'ensure_model',return_value='fixture'),patch.object(engine,'run',side_effect=run):
             engine.generate(request,'<EVIDENCE>The workshop was approved.</EVIDENCE>',Path(directory),meeting_notes=True)
             engine.generate(request,'<EVIDENCE>[00:00:01] The workshop was approved.</EVIDENCE>',Path(directory))
-        self.assertEqual(budgets,['1536','768'])
+        self.assertEqual(budgets,[('1536','16384',1800),('768','4096',600)])
+        # The largest transcript part, the instructions and the reply fit the context.
+        self.assertLessEqual(engine.EVIDENCE_CHARS/engine.CHARS_PER_TOKEN+engine.INSTRUCTION_TOKENS+engine.NOTES_BUDGET,engine.NOTES_CONTEXT)
 
     def test_rejected_reply_is_decoded_once_more_with_another_seed(self):
         seeds=[]
@@ -77,14 +79,14 @@ class MeetingNotesTests(unittest.TestCase):
 
     def test_long_notes_reduce_by_topic_without_inserting_source_times(self):
         calls,rows=[],[]
-        def generate(request,content,scratch,meeting_notes=False,title=False,notes=''):
+        def generate(request,content,scratch,meeting_notes=False,title=False,notes='',words=300):
             calls.append((content,meeting_notes,title))
             notes='Overview\nThe workshop covers privacy.\n\nAction items\n• Sarah drafts the guide by Friday.'
             return (notes,'Privacy workshop') if title else notes
         segments=[{'start_ms':i*30000,'text':('The workshop covers privacy. '*100)} for i in range(3)]
-        with patch.object(engine,'generate',side_effect=generate):
+        with patch.object(engine,'generate',side_effect=generate),patch.object(engine,'EVIDENCE_CHARS',6000):
             engine.summarize({'segments':segments},lambda **row:rows.append(row),Path('/tmp'))
-        self.assertGreater(len(calls),3)
+        self.assertEqual(len(calls),3)
         self.assertTrue(all(mode and not re.search(r'\[\d{2}:\d{2}:\d{2}\]',content) for content,mode,_ in calls))
         self.assertIn('Action items',rows[-1]['text'])
         # Only the pass that writes the final notes names the recording.
@@ -101,7 +103,7 @@ class MeetingNotesTests(unittest.TestCase):
 
     def test_the_persons_notes_steer_every_pass_but_are_never_evidence(self):
         calls=[]
-        def generate(request,content,scratch,meeting_notes=False,title=False,notes=''):
+        def generate(request,content,scratch,meeting_notes=False,title=False,notes='',words=300):
             calls.append(notes)
             result='Overview\nNote.'
             return (result,'Title') if title else result
@@ -123,20 +125,96 @@ class MeetingNotesTests(unittest.TestCase):
                 prompt=(scratch/'prompt.txt').read_text()
                 self.assertNotIn('<NOTES>',prompt);self.assertNotIn('NOTES block',prompt)
 
-    def test_odd_leftover_note_waits_for_a_partner_instead_of_a_solo_pass(self):
+    def test_notes_are_combined_whole_as_many_as_fit_and_never_alone(self):
+        # Until 0.3.10 pairs of notes were cut at 6,500 characters: a 37-minute
+        # podcast's final pass lost the last 562 characters of its second half.
+        calls,made=[],[]
+        def generate(request,content,scratch,meeting_notes=False,title=False,notes='',words=300):
+            calls.append((content,title))
+            made.append(f'Overview\nNote {len(made)+1} ends here.'.ljust(1200,'.'))
+            return (made[-1],'Title') if title else made[-1]
+        segments=[{'start_ms':i*30000,'text':('The workshop covers privacy. '*100)} for i in range(5)]
+        with patch.object(engine,'generate',side_effect=generate),patch.object(engine,'EVIDENCE_CHARS',3000):
+            engine.summarize({'segments':segments},lambda **row:None,Path('/tmp'))
+        self.assertEqual(len(calls),9)
+        combines=[content for content,_ in calls[5:]]
+        # Every note but the last reaches exactly one later pass, whole.
+        for note in made[:-1]:
+            self.assertEqual(sum(note in content for content in combines),1,note[:20])
+        # A note with nothing to combine with is never given a pass of its own.
+        self.assertTrue(all(sum(note in content for note in made)>=2 for content in combines))
+        self.assertEqual([title for _,title in calls],[False]*8+[True])
+
+    def test_an_hour_is_one_pass_and_longer_is_split_evenly(self):
+        for minutes,passes in ((60,1),(90,3)):
+            calls,rows=[],[]
+            def generate(request,content,scratch,meeting_notes=False,title=False,notes='',words=300):
+                calls.append(content)
+                return ('Overview\nNotes.','Title') if title else 'Overview\nNotes.'
+            # About 750 characters a minute, as the user's calls run.
+            segments=[{'start_ms':i*10000,'text':f'Sentence {i} of the call, with enough words in it to be ordinary speech.'+' and more'*5} for i in range(minutes*6)]
+            with patch.object(engine,'generate',side_effect=generate):
+                engine.summarize({'segments':segments},lambda **row:rows.append(row),Path('/tmp'))
+            self.assertEqual(len(calls),passes,minutes)
+            self.assertEqual(rows[-1]['title'],'Title')
+            if passes>1:
+                halves=[len(content) for content in calls[:2]]
+                self.assertLess(abs(halves[0]-halves[1]),200)
+                self.assertIn('Sentence 0 of',calls[0]);self.assertIn(f'Sentence {minutes*6-1} of',calls[1])
+
+    def test_notes_may_run_longer_for_a_longer_recording(self):
+        # One pass keeps to its number: a fixed 300 words squeezed an hour as hard as 20 minutes.
+        self.assertEqual([engine.note_words(c) for c in (2000,15000,30000,45000,95000)],[300,300,500,700,700])
+        for chars,style,expected in ((2000,'counselling','under 300 words'),(45000,'counselling','under 700 words'),(45000,'meeting','under 700 words'),
+                                     (2000,'custom','under 400 words'),(45000,'custom','under 700 words')):
+            with tempfile.TemporaryDirectory() as directory,patch.object(engine,'ensure_model',return_value='fixture'),patch.object(engine,'run',return_value=b'<voxloom_result>Overview\nx</voxloom_result>'):
+                engine.generate({'models':{'summary':'fixture'},'llama_cli':'fixture','threads':2,'summary_style':style,'summary_prompt':'Keep {this} as typed.'},
+                                '<EVIDENCE>x</EVIDENCE>',Path(directory),meeting_notes=True,words=engine.note_words(chars))
+                prompt=(Path(directory)/'prompt.txt').read_text()
+            self.assertIn(expected,prompt,(chars,style))
+            self.assertNotIn('{words}',prompt)
+            for rule in ['its end as well as its start','names, numbers, dates and places']:
+                self.assertIn(rule,prompt)
+            if style=='custom':self.assertIn('Keep {this} as typed.',prompt)
+        # Answers are not notes: no word target, no coverage rule.
+        with tempfile.TemporaryDirectory() as directory,patch.object(engine,'ensure_model',return_value='fixture'),patch.object(engine,'run',return_value=b'<voxloom_result>[00:00:01] x</voxloom_result>'):
+            engine.generate({'models':{'summary':'fixture'},'llama_cli':'fixture','threads':2},'<EVIDENCE>[00:00:01] x</EVIDENCE>',Path(directory))
+            self.assertNotIn('its end as well',(Path(directory)/'prompt.txt').read_text())
+
+    def test_each_part_gets_its_own_length_and_combining_the_whole_recordings(self):
         calls=[]
-        def generate(request,content,scratch,meeting_notes=False,title=False,notes=''):
-            calls.append(content)
-            notes=f'Overview\nNote {len(calls)}.'
-            return (notes,'Title') if title else notes
-        segments=[{'start_ms':i*30000,'text':('The workshop covers privacy. '*100)} for i in range(3)]
+        def generate(request,content,scratch,meeting_notes=False,title=False,notes='',words=300):
+            calls.append(words)
+            return ('Overview\nNotes.','Title') if title else 'Overview\nNotes.'
+        segments=[{'start_ms':i*10000,'text':'x'*299} for i in range(300)]
         with patch.object(engine,'generate',side_effect=generate):
             engine.summarize({'segments':segments},lambda **row:None,Path('/tmp'))
-        # Three batches: three note passes, one combine of the first pair, then
-        # the final combine of that result with the untouched third note.
-        self.assertEqual(len(calls),5)
-        self.assertIn('Note 3.',calls[-1]);self.assertIn('Note 4.',calls[-1])
-        self.assertNotIn('Note 3.',calls[3])
+        # 90,000 characters: three parts of about 30,000 (500 words each), then 700 for the whole.
+        self.assertEqual(calls,[500,500,500,700])
+
+    def test_even_parts_keep_every_character_in_order(self):
+        texts=[f'Line {i} '+'word '*(i%7) for i in range(50)]+['x'*30+' '+'y'*30]
+        groups=engine.even_parts(texts,100)
+        self.assertTrue(all(len('\n'.join(group))<100 for group in groups))
+        joined=' '.join(piece for group in groups for piece in group)
+        self.assertEqual(joined.replace(' ',''),''.join(texts).replace(' ',''))
+        self.assertEqual(engine.even_parts(['a','b'],100),[['a','b']])
+        sizes=[len('\n'.join(group)) for group in engine.even_parts(['x'*40]*5,100)]
+        self.assertEqual(sizes,[81,81,40])
+
+    def test_a_long_pass_keeps_its_progress_moving(self):
+        import time
+        events=[]
+        def generate(request,content,scratch,meeting_notes=False,title=False,notes='',words=300):
+            time.sleep(0.3)
+            return ('Overview\nNotes.','Title') if title else 'Overview\nNotes.'
+        with patch.object(engine,'generate',side_effect=generate),patch.object(engine,'PROGRESS_SECONDS',0.02),patch.object(engine,'pass_seconds',return_value=0.1):
+            engine.summarize({'segments':[{'start_ms':0,'text':'The workshop was approved.'}]},lambda **row:events.append(row),Path('/tmp'))
+        progress=[e['progress'] for e in events if e['type']=='progress']
+        self.assertGreater(len(progress),3)
+        self.assertEqual(progress,sorted(progress))
+        self.assertLess(progress[-2],1);self.assertEqual(progress[-1],1)
+        self.assertEqual(events[-1]['type'],'summary')
 
     def test_short_transcript_gets_title_from_its_only_pass(self):
         rows=[]
