@@ -28,6 +28,12 @@ class MeetingNotesTests(unittest.TestCase):
         with self.assertRaises(ValueError):engine.final_response(reply)
         with self.assertRaises(ValueError):engine.final_response('Overview\ncut off <voxloom_result>',allow_plain=True)
 
+    def test_console_colours_are_not_notes(self):
+        # The Windows CI run of 0.3.10's first draft stored a summary of nothing but ESC[33m.
+        with self.assertRaisesRegex(ValueError,'did not return a finished summary'):engine.final_response('\x1b[33m [end of text]\n\n',allow_plain=True)
+        self.assertEqual(engine.final_response('\x1b[33mOverview\nA call. [end of text]\x1b[0m',allow_plain=True),'Overview\nA call.')
+        self.assertEqual(engine.final_response('\x1b[33m<voxloom_result>Overview\nA call.</voxloom_result>\x1b[0m'),'Overview\nA call.')
+
     def test_reply_cut_off_by_the_token_budget_says_so(self):
         # The final merge of a 25-minute call stopped mid-sentence at 768 tokens, without an end marker.
         for reply in ['Overview\nA call.\n\nDecisions\nDocuments should\n\n','<voxloom_result>Overview\nA call.']:
@@ -173,13 +179,13 @@ class MeetingNotesTests(unittest.TestCase):
                 prompt=(Path(directory)/'prompt.txt').read_text()
             self.assertIn(expected,prompt,(chars,style))
             self.assertNotIn('{words}',prompt)
-            for rule in ['its end as well as its start','names, numbers, dates and places']:
+            for rule in ['from beginning to end','names, numbers, dates and places']:
                 self.assertIn(rule,prompt)
             if style=='custom':self.assertIn('Keep {this} as typed.',prompt)
         # Answers are not notes: no word target, no coverage rule.
         with tempfile.TemporaryDirectory() as directory,patch.object(engine,'ensure_model',return_value='fixture'),patch.object(engine,'run',return_value=b'<voxloom_result>[00:00:01] x</voxloom_result>'):
             engine.generate({'models':{'summary':'fixture'},'llama_cli':'fixture','threads':2},'<EVIDENCE>[00:00:01] x</EVIDENCE>',Path(directory))
-            self.assertNotIn('its end as well',(Path(directory)/'prompt.txt').read_text())
+            self.assertNotIn('from beginning to end',(Path(directory)/'prompt.txt').read_text())
 
     def test_each_part_gets_its_own_length_and_combining_the_whole_recordings(self):
         calls=[]

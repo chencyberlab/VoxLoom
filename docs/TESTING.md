@@ -18,6 +18,16 @@ Meaningful unit checks cover pause-aligned chunk planning, skipped-speech retrie
 
 Version 0.1.1 added a first-run 1B/E2B summary selector. Six browser tests pass, including the request payload, displayed estimate and locked selection during setup for 1B, E2B and no summaries. These use an explicitly mocked bridge, without downloading models. A separate Rust regression executes the real offline provisioning script with tiny SHA-256-checked fixture files and a stubbed runtime readiness probe. It verifies core plus only the chosen summary model, saved E2B selection after success, core-only setup, missing-summary failure without changing the saved selection, and rejection of an unknown profile. Native checks on the final 0.1.1 package also passed launch, compact/expand and Quit, with all three observed processes released. The setup action remains fully visible at 900×720 in the browser checks. No user library or installed app data is reset during updates.
 
+## Version 0.3.11: a short call's notes are written again
+
+The Windows real-engine CI job failed on 0.3.10 (run 48459105167): the workflow test's summary of the 11-second budget clip, with the typed note "- ask who signs off the budget", was stored as nothing but `ESC[33m`. Reproduced on Linux with the installed `llama-completion` and E2B: with 0.3.10's two coverage sentences ("Cover the whole conversation, its end as well as its start. Keep the concrete details...") the model's first token ended the reply, at seed 42 and a random seed, at 4,096 or 16,384 tokens of context, and at temperature 0.1, 0.5 and 0.8. Either sentence alone, no sentence, or the two joined into one all wrote proper notes, as did the same clip without the typed note. On Linux the empty reply failed as "did not return a finished summary"; the Windows build printed a console colour before it, which passed as notes.
+
+- **Fixed:** the coverage rule is one sentence ("Cover the whole conversation from beginning to end, and keep the concrete details that were said, such as names, numbers, dates and places."), and console colour codes are stripped from every reply before it is checked (`ANSI` in `final_response`).
+- **Short inputs** (the budget and garden clips, each with and without a typed note): all four wrote notes at the first seed.
+- **Long inputs:** the podcast's first 40 minutes took 1 pass and 400 s and wrote 362 words, placed in every ten-minute stretch (5, 4, 5 and 5 sentences). The user's 25-minute call that failed on 0.3.8 (17,005 characters, Meeting style; replayed on a copy of the library, deleted afterwards) took 1 pass and 176 s and finished at the first seed with a title and 475 words (0.3.9: 4 note passes and 3 merges).
+
+Validation: 64 Python checks (new: a reply of nothing but a console colour is rejected, and colours around finished notes are dropped).
+
 ## Version 0.3.10: an hour is summarised in one pass, and no merge is cut
 
 Measured on the i7-11370H (4 cores, 15 GiB) with the installed `llama-completion` and Gemma 4 E2B on two threads, the app's default.

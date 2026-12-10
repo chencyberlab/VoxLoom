@@ -419,3 +419,11 @@ Verified: see TESTING.md, "Version 0.3.10". On the 4-core laptop the 16K context
 Release result: built by the Apps workflow when this version reaches main, on the draft release v0.3.10. Not built locally as a package.
 Known limitations: E2B writes less than the limit allows (371 words where 650 were allowed for 40 minutes), so an hour's notes are shorter than 0.3.9's merged ones (866-982 words), which repeated themselves. Not measured: E4B, the generic engine on older processors, a company Windows laptop short of memory, and a real counselling recording. A part is sized by characters (3.2 a token, against 3.6-3.7 measured); text far denser than speech could still leave the reply no room.
 Next: a 20-minute call and a long role-play on a company Windows laptop with E2B, watching memory in Task Manager.
+
+Version 0.3.11: a short call's notes are written again
+Implemented: 0.3.10's two coverage sentences made E2B end a short call's notes before writing any when the person had typed a note, at every seed and temperature; the Windows CI job caught it, because the Windows `llama-completion` printed a console colour before the empty reply and it was stored as the summary. The rule is now one sentence, and console colour codes are stripped from every reply before it is checked, so an empty reply fails and is retried on every platform.
+Verified: see TESTING.md, "Version 0.3.11". The CI test's clip and three other short inputs wrote notes at the first seed; the podcast's first 40 minutes and the user's 25-minute call that failed on 0.3.8 each took one pass and finished at the first seed.
+Release result: built by the Apps workflow when this version reaches main, on the draft release v0.3.11. The v0.3.10 draft has the fault and should not be published.
+Known limitations: E2B can end a reply at once for a particular wording; a new seed or a warmer temperature did not help, so prompt changes must be checked on short inputs with and without a typed note, not only on long recordings. The rest as for 0.3.10.
+Next: the Windows real-engine CI job, then a 20-minute call and a long role-play on a company Windows laptop with E2B.
+
